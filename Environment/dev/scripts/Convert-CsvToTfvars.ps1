@@ -1,143 +1,157 @@
-param(
-    [string]$CsvPath,
-    [string]$TfvarsPath
-)
+#!/bin/bash
 
-$ErrorActionPreference = "Stop"
+set -e
 
 # ------------------------------------------------------------
 # Determine dev environment folder
 # ------------------------------------------------------------
 
-$DevFolder = Split-Path -Parent $PSScriptRoot
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEV_FOLDER="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# If paths are not provided, use default files in dev folder
-if ([string]::IsNullOrWhiteSpace($CsvPath)) {
-    $CsvPath = Join-Path $DevFolder "resource-groups.csv"
-}
+# ------------------------------------------------------------
+# Default paths
+# ------------------------------------------------------------
 
-if ([string]::IsNullOrWhiteSpace($TfvarsPath)) {
-    $TfvarsPath = Join-Path $DevFolder "terraform.tfvars"
-}
+CSV_PATH="${1:-$DEV_FOLDER/resource-groups.csv}"
+TFVARS_PATH="${2:-$DEV_FOLDER/terraform.tfvars}"
 
-Write-Host "============================================"
-Write-Host " CSV to Terraform Variables Conversion"
-Write-Host "============================================"
-Write-Host ""
+echo "============================================"
+echo " CSV to Terraform Variables Conversion"
+echo "============================================"
+echo ""
 
-Write-Host "Environment Folder : $DevFolder"
-Write-Host "CSV File            : $CsvPath"
-Write-Host "TFVARS File         : $TfvarsPath"
-Write-Host ""
+echo "Environment Folder : $DEV_FOLDER"
+echo "CSV File            : $CSV_PATH"
+echo "TFVARS File         : $TFVARS_PATH"
+echo ""
 
 # ------------------------------------------------------------
 # Validate CSV file
 # ------------------------------------------------------------
 
-if (-not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
-    throw "CSV file not found: $CsvPath"
-}
+if [ ! -f "$CSV_PATH" ]; then
+    echo "ERROR: CSV file not found: $CSV_PATH"
+    exit 1
+fi
 
-Write-Host "CSV file found."
-Write-Host ""
+echo "CSV file found."
+echo ""
 
 # ------------------------------------------------------------
 # Read CSV
 # ------------------------------------------------------------
 
-$resourceGroups = @(Import-Csv -LiteralPath $CsvPath)
+RESOURCE_GROUP_COUNT=$(tail -n +2 "$CSV_PATH" | grep -v '^[[:space:]]*$' | wc -l | tr -d ' ')
 
-if ($resourceGroups.Count -eq 0) {
-    throw "CSV file is empty."
-}
+if [ "$RESOURCE_GROUP_COUNT" -eq 0 ]; then
+    echo "ERROR: CSV file is empty."
+    exit 1
+fi
 
-Write-Host "Resource groups found: $($resourceGroups.Count)"
-Write-Host ""
+echo "Resource groups found: $RESOURCE_GROUP_COUNT"
+echo ""
 
 # ------------------------------------------------------------
 # Validate CSV headers
 # ------------------------------------------------------------
 
-$requiredColumns = @(
-    "resource_group_name",
-    "location"
-)
+HEADER=$(head -n 1 "$CSV_PATH")
 
-$csvColumns = $resourceGroups[0].PSObject.Properties.Name
+if ! echo "$HEADER" | grep -q "resource_group_name"; then
+    echo "ERROR: Required CSV column 'resource_group_name' is missing."
+    exit 1
+fi
 
-foreach ($column in $requiredColumns) {
-
-    if ($column -notin $csvColumns) {
-        throw "Required CSV column '$column' is missing."
-    }
-}
+if ! echo "$HEADER" | grep -q "location"; then
+    echo "ERROR: Required CSV column 'location' is missing."
+    exit 1
+fi
 
 # ------------------------------------------------------------
-# Validate data and detect duplicates
+# Create temporary file
 # ------------------------------------------------------------
 
-$seenResourceGroups = @{}
+TEMP_FILE=$(mktemp)
 
-$tfvarsContent = New-Object System.Collections.Generic.List[string]
+trap 'rm -f "$TEMP_FILE"' EXIT
 
-$tfvarsContent.Add("resource_groups = {")
+# Terraform variable start
+echo 'resource_groups = {' > "$TEMP_FILE"
 
-foreach ($rg in $resourceGroups) {
+# ------------------------------------------------------------
+# Read CSV
+# ------------------------------------------------------------
 
-    $rgName = if ($null -ne $rg.resource_group_name) {
-        $rg.resource_group_name.Trim()
-    }
-    else {
-        ""
-    }
+tail -n +2 "$CSV_PATH" | while IFS=',' read -r RG_NAME LOCATION
+do
 
-    $location = if ($null -ne $rg.location) {
-        $rg.location.Trim()
-    }
-    else {
-        ""
-    }
+    # Remove surrounding spaces
+    RG_NAME=$(echo "$RG_NAME" | xargs)
+    LOCATION=$(echo "$LOCATION" | xargs)
 
+    # --------------------------------------------------------
     # Validate resource group name
-    if ([string]::IsNullOrWhiteSpace($rgName)) {
-        throw "Resource group name cannot be empty."
-    }
+    # --------------------------------------------------------
 
+    if [ -z "$RG_NAME" ]; then
+        echo "ERROR: Resource group name cannot be empty."
+        exit 1
+    fi
+
+    # --------------------------------------------------------
     # Validate location
-    if ([string]::IsNullOrWhiteSpace($location)) {
-        throw "Location cannot be empty for resource group '$rgName'."
-    }
+    # --------------------------------------------------------
 
-    # Detect duplicate resource group names
-    if ($seenResourceGroups.ContainsKey($rgName)) {
-        throw "Duplicate resource group found: '$rgName'."
-    }
+    if [ -z "$LOCATION" ]; then
+        echo "ERROR: Location cannot be empty for resource group '$RG_NAME'."
+        exit 1
+    fi
 
-    $seenResourceGroups[$rgName] = $true
+    # --------------------------------------------------------
+    # Detect duplicate resource groups
+    # --------------------------------------------------------
 
+    DUPLICATE_COUNT=$(tail -n +2 "$CSV_PATH" \
+        | cut -d',' -f1 \
+        | sed 's/^ *//;s/ *$//' \
+        | grep -Fx "$RG_NAME" \
+        | wc -l \
+        | tr -d ' ')
+
+    if [ "$DUPLICATE_COUNT" -gt 1 ]; then
+        echo "ERROR: Duplicate resource group found: '$RG_NAME'."
+        exit 1
+    fi
+
+    # --------------------------------------------------------
     # Add Terraform configuration
-    $tfvarsContent.Add("")
-    $tfvarsContent.Add("  `"$rgName`" = {")
-    $tfvarsContent.Add("    name     = `"$rgName`"")
-    $tfvarsContent.Add("    location = `"$location`"")
-    $tfvarsContent.Add("  }")
-}
+    # --------------------------------------------------------
 
-$tfvarsContent.Add("}")
+    echo "" >> "$TEMP_FILE"
+
+    echo "  \"$RG_NAME\" = {" >> "$TEMP_FILE"
+    echo "    name     = \"$RG_NAME\"" >> "$TEMP_FILE"
+    echo "    location = \"$LOCATION\"" >> "$TEMP_FILE"
+    echo "  }" >> "$TEMP_FILE"
+
+done
+
+echo "}" >> "$TEMP_FILE"
 
 # ------------------------------------------------------------
 # Write terraform.tfvars
 # ------------------------------------------------------------
 
-$tfvarsContent | Set-Content -LiteralPath $TfvarsPath -Encoding UTF8
+mv "$TEMP_FILE" "$TFVARS_PATH"
 
-Write-Host ""
-Write-Host "============================================"
-Write-Host " SUCCESS"
-Write-Host "============================================"
-Write-Host ""
-Write-Host "terraform.tfvars created successfully."
-Write-Host ""
-Write-Host "Output:"
-Write-Host $TfvarsPath
-Write-Host ""
+echo ""
+echo "============================================"
+echo " SUCCESS"
+echo "============================================"
+echo ""
+echo "terraform.tfvars created successfully."
+echo ""
+echo "Output:"
+echo "$TFVARS_PATH"
+echo ""
